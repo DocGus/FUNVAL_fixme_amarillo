@@ -9,6 +9,7 @@ export class UsersService {
 
   async create(createUserDto: CreateUserDto) {
     const existing = await this.findByEmail(createUserDto.email);
+
     if (existing) {
       throw new ConflictException('El correo ya está registrado');
     }
@@ -20,7 +21,7 @@ export class UsersService {
         name: createUserDto.name,
         email: createUserDto.email,
         password: hashedPassword,
-        role: createUserDto.role ?? 'USER',
+        role: 'USER',
       },
     });
 
@@ -32,7 +33,16 @@ export class UsersService {
   }
 
   async findById(id: number) {
-    return this.prisma.user.findUnique({ where: { id } });
+    return this.prisma.user.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        createdAt: true,
+      },
+    });
   }
 
   private sanitize(user: { password: string; [key: string]: unknown }) {
