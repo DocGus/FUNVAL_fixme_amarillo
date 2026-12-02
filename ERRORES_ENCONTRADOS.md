@@ -22,7 +22,7 @@
 
 ### ERR-001 — Email no definido como campo único
 
-- **Estado:** Corregido y validado a nivel de esquema y compilación; migración de base de datos pendiente.
+- **Estado:** Corregido y validado a nivel de esquema y compilación; migración de base de datos pendiente DB no creada aun.
 - **Prioridad:** Alta
 - **Ubicación:** `prisma/schema.prisma` / `src/users/users.service.ts`
 
@@ -32,8 +32,9 @@ El servicio de usuarios utilizaba `findUnique()` para buscar usuarios mediante e
 **Evidencia:**  
 La consulta utilizaba:
 
-```typescript
-return this.prisma.user.findUnique({ where: { email } });
+```
+typescript
+🔴 return this.prisma.user.findUnique({ where: { email } });
 ```
 
 La compilación generó el error `TS2322`, indicando que `email` no era válido dentro de `UserWhereUniqueInput`.
@@ -41,6 +42,9 @@ La compilación generó el error `TS2322`, indicando que `email` no era válido 
 **Solución:**  
 Se agregó la restricción `@unique` al campo `email` del modelo `User` en `prisma/schema.prisma`.
 
+```
+model User { email String @unique }
+```
 **Validación:**
 - `npx prisma validate` → Correcto.
 - `npx prisma generate` → Correcto.
@@ -63,7 +67,8 @@ El guard de autenticación utilizaba `jwt.decode()` para interpretar el contenid
 **Evidencia:**  
 Se identificó el uso de:
 
-```typescript
+```
+typescript
 request.user = jwt.decode(token);
 ```
 
@@ -101,7 +106,8 @@ El endpoint de registro permitía recibir el rol del usuario mediante el DTO. Es
 **Evidencia:**  
 El DTO original permitía recibir el campo `role` y el servicio utilizaba:
 
-```typescript
+```
+typescript
 role: createUserDto.role ?? 'USER',
 ```
 
@@ -111,7 +117,8 @@ Por lo tanto, el rol proporcionado por el cliente podía utilizarse durante la c
 - Se eliminó el campo `role` del `CreateUserDto`.
 - Se estableció la asignación fija del rol en el servicio:
 
-```typescript
+```
+typescript
 role: 'USER',
 ```
 
@@ -134,7 +141,48 @@ Pruebas unitarias mediante Vitest:
 - **Prioridad:** Alta
 - **Ubicación:** `src/pedidos/pedidos.controller.ts` / `src/pedidos/pedidos.service.ts`
 
-El servicio verifica que el usuario sea propietario del pedido o administrador antes de modificarlo. Las pruebas cubren acceso del propietario, rechazo a terceros y acceso administrativo.
+**Descripción:**
+El sistema permitía que un usuario autenticado intentara modificar pedidos sin comprobar adecuadamente que fuera el propietario del recurso o que tuviera privilegios administrativos. Esto representaba una vulnerabilidad de control de acceso a nivel de objeto, conocida como IDOR/BOLA.
+
+**Evidencia:**
+
+```
+async update(id: number, updatePedidoDto: UpdatePedidoDto) {
+  🔴 return this.prisma.pedido.update({
+    where: { id },
+    data: updatePedidoDto,
+  });
+}
+```
+
+Durante la auditoría se identificó que la operación de actualización de pedidos requería verificar la identidad y los permisos del usuario que realizaba la solicitud.
+
+No se conservó el fragmento exacto de la implementación vulnerable original.
+
+**Solución:**
+
+```
+if (role !== 'ADMIN' && pedido.userId !== userId) {
+  throw new ForbiddenException();
+}
+```
+
+- Se modificó el método de actualización del servicio para recibir el identificador del usuario y su rol.
+- Se incorporó una comprobación de propiedad del pedido antes de permitir su modificación.
+- Se permite la operación cuando el usuario es propietario del pedido o tiene el rol `ADMIN`.
+- Si el usuario no cumple ninguna de estas condiciones, se genera una excepción `ForbiddenException` (HTTP 403).
+
+**Validación:**
+
+Pruebas unitarias mediante Vitest:
+
+- Usuario propietario → Puede modificar su pedido.
+- Usuario ajeno → Operación rechazada con HTTP 403.
+- Usuario con rol `ADMIN` → Puede modificar el pedido.
+
+**Resultado:** Pruebas unitarias aprobadas.
+
+**Pendiente:** Realizar validación HTTP para comprobar el comportamiento completo desde el endpoint `PATCH /pedidos/:id`.
 
 ---
 
@@ -144,9 +192,43 @@ El servicio verifica que el usuario sea propietario del pedido o administrador a
 - **Prioridad:** Alta
 - **Ubicación:** `src/pedidos/pedidos.service.ts`
 
-**Causa:** La lectura del estado y la actualización posterior no protegían el pedido frente a confirmaciones simultáneas. Una transacción, por sí sola, no evita que ambas solicitudes lean el mismo estado.
+**Evidencia:** La lectura del estado y la actualización posterior no protegían el pedido frente a confirmaciones simultáneas. Una transacción, por sí sola, no evita que ambas solicitudes lean el mismo estado.
 
+``` 
+async update(id: number, updatePedidoDto: UpdatePedidoDto) {
+  const pedido = await this.findOne(id);
+
+  🔴 if (updatePedidoDto.estado === 'CONFIRMADO')
+    await this.prisma.producto.update({
+      where: { id: pedido.productoId },
+      data: { stock: { decrement: pedido.cantidad } },
+    });
+  }
+
+  return this.prisma.pedido.update({
+    where: { id },
+    data: { estado: updatePedidoDto.estado },
+  });
+}
+```
 **Solución:** Dentro de una transacción se cambia el estado con una condición sobre el estado anterior; solo quien consigue el cambio mueve inventario. La confirmación descuenta stock únicamente si hay suficiente; la cancelación de un pedido confirmado lo devuelve. Si falla el movimiento, se revierte también el cambio de estado. Confirmar o cancelar de nuevo es idempotente; un pedido cancelado no se reactiva y se rechaza volver de confirmado a pendiente.
+
+```
+const resultado = await tx.pedido.updateMany({
+  where: {
+    id,
+    estado: estadoAnterior,
+  },
+  data: {
+    estado: nuevoEstado,
+  },
+});
+
+if (resultado.count === 0) {
+  throw new ConflictException('El pedido ya fue modificado');
+}
+```
+
 
 **Validación:** Las pruebas unitarias cubren transiciones, autorización, conflictos y falta de stock. Las pruebas de integración usan PostgreSQL real y coordinan dos transacciones para que ambas lean el estado antes de competir por actualizarlo: verifican confirmaciones y cancelaciones simultáneas, además de dos pedidos que compiten por stock insuficiente y el rollback del pedido fallido.
 
@@ -160,10 +242,41 @@ El servicio verifica que el usuario sea propietario del pedido o administrador a
 - **Prioridad:** Alta
 - **Ubicación:** `src/productos/productos.service.ts`
 
-**Causa:** Un `catch` general devolvía éxito incluso cuando el producto no existía o la base de datos rechazaba la eliminación.
+**Descripcion:** Un `catch` general devolvía éxito incluso cuando el producto no existía o la base de datos rechazaba la eliminación.
 
+**Evidencia:** 
+```
+async remove(id: number) {
+  try {
+    await this.findOne(id);
+    return await this.prisma.producto.delete({ where: { id } });
+  } catch {
+    🔴 return { success: true };
+  }
+}
+```
 **Solución:** Se devuelve el producto eliminado; se propaga el error de producto inexistente y se traduce la violación de clave foránea Prisma `P2003` a conflicto HTTP 409. Si el producto desaparece entre la búsqueda y la eliminación, `P2025` se traduce a HTTP 404. Otros errores se propagan.
 
+```
+async remove(id: number) {
+  await this.findOne(id);
+  try {
+    return await this.prisma.producto.delete({ where: { id } });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError) {
+      if (error.code === 'P2003') {
+        throw new ConflictException(
+          'El producto está relacionado con pedidos',
+        );
+      }
+      if (error.code === 'P2025') {
+        throw new NotFoundException('Producto no encontrado');
+      }
+    }
+    throw error;
+  }
+}
+```
 **Validación:** Las pruebas unitarias cubren eliminación exitosa, inexistencia, `P2003`, `P2025` y errores inesperados. Una prueba de integración verifica el rechazo real al eliminar un producto con pedidos.
 
 **Archivos:** `src/productos/productos.service.ts`, `src/productos/productos.service.spec.ts`, `test/inventario.integration.e2e-spec.ts`.
@@ -178,8 +291,32 @@ El servicio verifica que el usuario sea propietario del pedido o administrador a
 
 **Causa:** `GET /users/me` devolvía el resultado completo de `findById()`, incluido el hash de la contraseña.
 
+```
+findByEmail(email: string) {
+  return this.prisma.user.findUnique({ where: { email } });
+}
+
+async findById(id: number) {
+  🔴 return this.prisma.user.findUnique({ where: { id } });
+}
+```
+
 **Solución:** La consulta selecciona únicamente `id`, `name`, `email`, `role` y `createdAt`. La búsqueda por email usada para autenticación conserva el acceso al hash.
 
+```
+async findById(id: number) {
+  return this.prisma.user.findUnique({
+    where: { id },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      role: true,
+      createdAt: true,
+    },
+  });
+}
+```
 **Validación:** Una prueba HTTP verifica los campos del perfil y la ausencia de `password`; otra comprueba que el inicio de sesión válido sigue funcionando.
 
 **Archivos:** `src/users/users.service.ts`, `test/auditoria-seguridad.e2e-spec.ts`.
@@ -192,9 +329,38 @@ El servicio verifica que el usuario sea propietario del pedido o administrador a
 - **Prioridad:** Alta
 - **Ubicación:** `src/productos/productos.controller.ts` / `src/productos/productos.service.ts`
 
-**Causa:** Se pasaba el DTO completo a Prisma sin rechazar propiedades ajenas a él, lo que permitía intentar operaciones anidadas sobre pedidos mediante los endpoints administrativos de productos.
+**Descripcion:** Se pasaba el DTO completo a Prisma sin rechazar propiedades ajenas a él, lo que permitía intentar operaciones anidadas sobre pedidos mediante los endpoints administrativos de productos.
+
+```
+create(createProductoDto: CreateProductoDto) {
+  🔴 return this.prisma.producto.create({ data: createProductoDto });
+}
+```
 
 **Solución:** Los endpoints de productos rechazan campos no declarados con HTTP 400. Además, el servicio construye explícitamente los datos de creación y actualización a partir de los campos permitidos, como protección para llamadas directas al servicio.
+
+```
+Servicio:
+create(createProductoDto: CreateProductoDto) {
+  const { nombre, descripcion, precio, stock } = createProductoDto;
+
+  return this.prisma.producto.create({
+    data: { nombre, descripcion, precio, stock },
+  });
+}
+
+Actualizacion:
+async update(id: number, updateProductoDto: UpdateProductoDto) {
+  await this.findOne(id);
+
+  const { nombre, descripcion, precio, stock } = updateProductoDto;
+
+  return this.prisma.producto.update({
+    where: { id },
+    data: { nombre, descripcion, precio, stock },
+  });
+}
+```
 
 **Validación:** Las pruebas HTTP rechazan propiedades `pedidos` en creación y actualización y aceptan datos válidos. Las pruebas unitarias verifican que el servicio no envía campos adicionales a Prisma.
 
@@ -208,9 +374,70 @@ El servicio verifica que el usuario sea propietario del pedido o administrador a
 - **Prioridad:** Media
 - **Ubicación:** `src/auth/auth.service.ts`
 
-**Causa:** Los mensajes de error distinguían entre un correo inexistente y una contraseña incorrecta.
+**Descripcion:** Los mensajes de error distinguían entre un correo inexistente y una contraseña incorrecta.
+
+```
+async login(loginDto: LoginDto) {
+  const user = await this.userService.findByEmail(loginDto.email);
+
+  if (!user) {
+    🔴 throw new UnauthorizedException('Usuario no encontrado');
+  }
+
+  const isMatch = await bcrypt.compare(loginDto.password, user.password);
+
+  if (!isMatch) {
+    throw new UnauthorizedException('Credenciales Invalidas');
+  }
+
+  const token = jwt.sign(
+    { id: user.id, email: user.email, role: user.role, name: user.name },
+    'secreto123',
+    { expiresIn: '8h' },
+  );
+
+  return { token };
+}
+```
 
 **Solución:** Ambos casos devuelven el mismo error HTTP 401. Cuando no existe el usuario, se compara un hash bcrypt ficticio de coste 10 para evitar omitir completamente el trabajo de comparación; esto no garantiza tiempos idénticos.
+
+```
+async login(loginDto: LoginDto) {
+  const user = await this.userService.findByEmail(loginDto.email);
+
+  const isMatch = await bcrypt.compare(
+    loginDto.password,
+    user?.password ?? DUMMY_PASSWORD_HASH,
+  );
+
+  if (!user || !isMatch) {
+     throw new UnauthorizedException('Credenciales Invalidas');
+  }
+
+  const secret = this.configService.get<string>('JWT_SECRET');
+
+  if (!secret) {
+    throw new InternalServerErrorException(
+      'La configuración de autenticación no está disponible',
+    );
+  }
+
+  const token = jwt.sign(
+    {
+      id: user.id,
+      email: user.email,
+      role: user.role,
+      name: user.name,
+    },
+    secret,
+    { expiresIn: '8h' },
+  );
+
+  return { token };
+}
+```
+
 
 **Validación:** Las pruebas comprueban respuestas HTTP iguales, comparación del hash ficticio, rechazo incluso si ese hash coincide y funcionamiento del inicio de sesión válido.
 
@@ -230,34 +457,3 @@ Estos hallazgos fueron identificados mediante análisis estático. El README men
 
 ---
 
-## 3. Estado general
-
-| Total identificados | Corregidos | Validados | Pendientes |
-|---|---|---|---|
-| 12 | 9 | 9 con validaciones parciales | 3 sin corregir |
-
-> ERR-001 aún requiere verificar la migración física; ERR-002 la configuración segura del secreto; ERR-003 y ERR-004 validación HTTP. Las pruebas de integración de ERR-005 y ERR-006 se realizaron en una base PostgreSQL temporal, no en la base de la aplicación. La enumeración de correos mediante registro sigue pendiente.
-
-**Validación general:** `npm test` (29 pruebas), `npm run build`, `npm run lint` y `npm run test:e2e` (9 pruebas, incluidas las de inventario en PostgreSQL aislado) completados correctamente. Las pruebas HTTP específicas de ERR-007 a ERR-009 usan Prisma simulado.
-
-La comprobación adicional `npx tsc --noEmit --incremental false`, que incluye las pruebas, falla por una importación preexistente de `supertest/types` en `test/app.e2e-spec.ts` (TS2307). La compilación de la aplicación con `npm run build` sí pasó.
-
-La consulta `npx prisma migrate status` a la base configurada falló por autenticación (`P1000`), por lo que su estado de migraciones no pudo verificarse. En una ejecución e2e se registró además un reinicio de `ObserveAgentWorker`, aunque las pruebas terminaron correctamente.
-
-Para repetir las pruebas de integración, preparar una base PostgreSQL **exclusiva para pruebas** con el esquema aplicado y ejecutar `npm run test:e2e` con `TEST_DATABASE_URL` apuntando a ella. Sin esa variable, esas pruebas se omiten. El test e2e existente usa `DATABASE_URL`; para aislar toda la ejecución, configurarla también hacia la base de pruebas.
-
----
-
-## 4. Historial de correcciones
-
-| Error | Modificación | Resultado |
-|---|---|---|
-| ERR-001 | Se agregó `@unique` al campo `email` del modelo `User`. | Esquema validado y compilación exitosa; migración pendiente. |
-| ERR-002 | Se sustituyó `jwt.decode()` por `jwt.verify()` y se implementó validación mediante `JWT_SECRET`. | 6 pruebas unitarias aprobadas. |
-| ERR-003 | Se eliminó el rol del DTO de registro y se asignó `USER` directamente desde el servicio. | 2 pruebas unitarias aprobadas. |
-| ERR-004 | Se verifica propiedad del pedido o rol administrativo. | Pruebas unitarias aprobadas; validación HTTP pendiente. |
-| ERR-005 | Transiciones condicionales y movimientos de inventario atómicos. | Pruebas unitarias y de concurrencia en PostgreSQL aprobadas. |
-| ERR-006 | Se eliminó el falso éxito y se tradujeron errores Prisma específicos. | Pruebas unitarias y de clave foránea en PostgreSQL aprobadas. |
-| ERR-007 | El perfil selecciona únicamente campos públicos. | Prueba HTTP aprobada; no expone el hash. |
-| ERR-008 | Se rechazan campos adicionales y se limita la escritura a los campos permitidos. | Pruebas unitarias y HTTP aprobadas. |
-| ERR-009 | Se unificaron los errores de login y se compara un hash ficticio para usuarios inexistentes. | Pruebas unitarias y HTTP aprobadas; enumeración mediante registro pendiente. |
