@@ -12,9 +12,9 @@
 | 4 | Revisión de dependencias | Identificado stack NestJS, Prisma, PostgreSQL, JWT y herramientas de testing. |
 | 5 | Revisión de estructura | Identificados módulos Auth, Users, Productos, Pedidos y Prisma; ubicados controllers, services, DTOs, guards y decorators. |
 | 6 | Revisión de Prisma y base de datos | Identificados modelos User, Producto y Pedido, relaciones, enums y restricciones. Esquema validado correctamente. |
-| 7 | Revisión de módulos y endpoints | Pendiente |
-| 8 | Revisión de autenticación y autorización | Se identificaron y corrigieron vulnerabilidades en la validación JWT y el registro de usuarios. |
-| 9 | Revisión de pruebas | Se implementaron pruebas unitarias para JWT y UsersService; 8 pruebas aprobadas. |
+| 7 | Revisión de módulos y endpoints | Se localizaron endpoints públicos y protegidos para orientar la auditoría de seguridad y autorización. |
+| 8 | Revisión de autenticación y autorización | Se auditan mecanismos de autenticación JWT, registro de usuarios, control de roles y propiedad de recursos. Se identificaron y corrigieron vulnerabilidades relacionadas con validación de tokens, escalamiento de privilegios, acceso no autorizado y exposición de información sensible.|
+| 9 | Revisión de pruebas | Se implementaron pruebas unitarias, HTTP y de integración para validar autenticación, autorización, protección de datos, validación de entradas y operaciones de inventario. Se ejecutaron 29 pruebas unitarias y 9 pruebas E2E; las validaciones de compilación y lint también finalizaron correctamente. |
 
 ---
 
